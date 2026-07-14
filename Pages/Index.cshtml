@@ -1,0 +1,510 @@
+﻿@page
+@model IndexModel
+@{
+    ViewData["Title"] = "Home page";
+}
+
+<div class="text-center" style="width: 100%; min-height: 100vh; box-sizing: border-box; padding: 0.75rem 1rem; overflow-x: hidden;">    
+    <div class="row g-3 align-items-start">
+        <div class="col-12 col-xl-8">
+            <div style="width: 100%; text-align: left; box-sizing: border-box;">                
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap;">
+                    <label for="sqlQuery" style="margin: 0;"><strong>DuckDB Query</strong></label>
+                    <pre id="output" style="margin: 0; text-align: right; box-sizing: border-box; background: transparent; border: 0; padding: 0; white-space: pre-wrap;">Click "Load Data" in the top menu to initialize and ingest rows into DuckDB.</pre>
+                </div>
+                <div style="margin-top: 0.5rem; display: flex; gap: 0.5rem; align-items: stretch; flex-wrap: wrap;">
+                    <textarea id="sqlQuery" rows="4" style="flex: 1 1 560px; min-width: 320px; margin-top: 0;" disabled>SELECT * FROM questions_data LIMIT 100;</textarea>
+                    <div style="display: flex; flex-direction: column; gap: 0.5rem;">
+                        <button id="runQuery" disabled>Run Query</button>
+                        <button id="visualizeBtn" disabled style="background: #FF9800; color: white; border: none; padding: 0.5rem 1rem; border-radius: 4px; cursor: pointer; display: none;">Visualize</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="col-12 col-xl-4">
+            <div id="endpointStats" style="width: 100%; text-align: left; border: 1px solid #dbe5ff; background: linear-gradient(135deg, #ffffff 0%, #f6f9ff 100%); padding: 0.7rem 0.85rem; font-size: 0.9rem; border-radius: 12px; box-shadow: 0 8px 20px rgba(21, 64, 126, 0.08); box-sizing: border-box;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.55rem;">
+                    <div style="font-weight: 700; color: #1f3b73; letter-spacing: 0.02em;">DuckDB Tables</div>
+                </div>
+
+                <div style="display: grid; gap: 0.35rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.35rem 0.4rem; border: 1px dashed #d4e1fb; border-radius: 8px; background: #fcfdff;">
+                        <span style="color: #3a4a68; font-family: Consolas, monospace;">questions_data</span>
+                        <span id="fabricCountBadge" style="background: #e9f2ff; color: #1a4d9b; border: 1px solid #c8dbff; border-radius: 999px; padding: 0.08rem 0.5rem; font-weight: 700;">-</span>
+                    </div>
+                    <div style="display: flex; justify-content: space-between; align-items: center; padding: 0.35rem 0.4rem; border: 1px dashed #d4e1fb; border-radius: 8px; background: #fcfdff;">
+                        <span style="color: #3a4a68; font-family: Consolas, monospace;">user_data</span>
+                        <span id="userCountBadge" style="background: #e9f2ff; color: #1a4d9b; border: 1px solid #c8dbff; border-radius: 999px; padding: 0.08rem 0.5rem; font-weight: 700;">-</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>    
+    <div id="gridContainer" style="width: 100%; margin: 1rem auto; max-height: 60vh; overflow: auto; border: 1px solid #ddd; box-sizing: border-box;"></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+<script type="module">        
+        import * as duckdb from 'https://cdn.jsdelivr.net/npm/@@duckdb/duckdb-wasm@1.33.1-dev57.0/+esm'
+
+        let db = null;
+        let conn = null;
+        let isDataLoaded = false;
+        let parquetFileSequence = 0;
+        let lastQueryResults = null;
+        let lastQueryColumns = null;
+        let isChartMode = false;
+        let currentChart = null;
+
+        const outputElement = document.getElementById('output');
+        const queryElement = document.getElementById('sqlQuery');
+        const runQueryButton = document.getElementById('runQuery');
+        const visualizeBtn = document.getElementById('visualizeBtn');
+        const gridContainer = document.getElementById('gridContainer');
+        const loadDataNavElement = document.getElementById('loadDataNav');
+        const refreshDataNavElement = document.getElementById('refreshDataNav');
+        const fabricCountBadgeElement = document.getElementById('fabricCountBadge');
+        const userCountBadgeElement = document.getElementById('userCountBadge');
+
+        function setEndpointRowCounts(fabricCount, userCount) {
+            if (fabricCountBadgeElement) {
+                fabricCountBadgeElement.innerText = String(fabricCount);
+            }
+
+            if (userCountBadgeElement) {
+                userCountBadgeElement.innerText = String(userCount);
+            }
+        }
+
+        function escapeHtml(value) {
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/\"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function renderGrid(rows) {
+            if (!rows || rows.length === 0) {
+                gridContainer.innerHTML = '<p>No rows returned.</p>';
+                return;
+            }
+
+            const columns = Object.keys(rows[0]);
+            const headerHtml = columns.map(col => `<th style="padding: 0.5rem; border: 1px solid #ccc; background: #f7f7f7; text-align: left; position: sticky; top: 0; z-index: 1;">${escapeHtml(col)}</th>`).join('');
+            const bodyHtml = rows.map(row => {
+                const cells = columns.map(col => {
+                    const value = row[col] ?? '';
+                    return `<td style="padding: 0.5rem; border: 1px solid #ddd; white-space: nowrap;">${escapeHtml(value)}</td>`;
+                }).join('');
+                return `<tr>${cells}</tr>`;
+            }).join('');
+
+            gridContainer.innerHTML = `<table style="border-collapse: collapse; min-width: 100%; font-size: 0.95rem;"><thead><tr>${headerHtml}</tr></thead><tbody>${bodyHtml}</tbody></table>`;
+            isChartMode = false;
+            if (visualizeBtn) visualizeBtn.innerText = 'Visualize';
+        }
+
+        function visualizeResults(rows, columns) {
+            if (!rows || rows.length < 2 || !columns || columns.length < 2) {
+                renderGrid(rows);
+                return;
+            }
+
+            try {
+                const isNumeric = (val) => {
+                    if (typeof val === 'bigint') return true;
+                    const strVal = String(val).trim();
+                    return strVal !== '' && !isNaN(parseFloat(strVal)) && isFinite(parseFloat(strVal));
+                };
+                
+                const toNumber = (val) => {
+                    if (typeof val === 'bigint') return Number(val);
+                    return parseFloat(String(val));
+                };
+                
+                // Find first numeric column for Y-axis
+                let yIdx = 1;
+                for (let i = 1; i < columns.length; i++) {
+                    if (rows.some(r => isNumeric(r[columns[i]]))) {
+                        yIdx = i;
+                        break;
+                    }
+                }
+
+                const xLabel = columns[0];
+                const yLabel = columns[yIdx];
+                
+                const xData = rows.map(r => String(r[xLabel]));
+                const yData = rows.map(r => {
+                    const val = r[yLabel];
+                    return isNumeric(val) ? toNumber(val) : 0;
+                });
+
+                // Dispose previous chart if exists
+                if (currentChart) {
+                    currentChart.dispose();
+                }
+
+                gridContainer.innerHTML = '<div id="chartContainer" style="width: 100%; height: 500px;"></div>';
+                const chartDom = document.getElementById('chartContainer');
+                currentChart = echarts.init(chartDom);
+                
+                const option = {
+                    title: {
+                        text: `${yLabel} by ${xLabel}`
+                    },
+                    tooltip: {
+                        trigger: 'axis',
+                        axisPointer: { type: 'shadow' }
+                    },
+                    grid: {
+                        left: '3%',
+                        right: '4%',
+                        bottom: '3%',
+                        top: '12%',
+                        containLabel: true
+                    },
+                    xAxis: {
+                        type: 'category',
+                        data: xData,
+                        name: xLabel
+                    },
+                    yAxis: {
+                        type: 'value',
+                        name: yLabel
+                    },
+                    series: [{
+                        data: yData,
+                        type: 'bar',
+                        itemStyle: {
+                            color: 'rgba(75, 192, 192, 0.8)'
+                        }
+                    }]
+                };
+
+                currentChart.setOption(option);
+                isChartMode = true;
+                if (visualizeBtn) visualizeBtn.innerText = 'Show Table';
+            } catch (err) {
+                outputElement.innerText = 'Chart Error: ' + err.message;
+                renderGrid(rows);
+            }
+        }
+
+        function toTsQueryParam(maxTsValue) {
+            if (maxTsValue === null || maxTsValue === undefined) {
+                return null;
+            }
+
+            if (typeof maxTsValue === 'bigint') {
+                return maxTsValue.toString();
+            }
+
+            const text = String(maxTsValue).trim();
+            if (!text || text.toLowerCase() === 'null') {
+                return null;
+            }
+
+            const integerText = text.includes('.') ? text.split('.')[0] : text;
+            if (!/^\d+$/.test(integerText)) {
+                return null;
+            }
+
+            return integerText;
+        }
+
+        async function runQuery() {
+            if (!conn || !isDataLoaded) {
+                outputElement.innerText = 'Please load data first.';
+                return;
+            }
+
+            const sql = queryElement.value.trim();
+            if (!sql) {
+                outputElement.innerText = 'Please enter a SQL query.';
+                return;
+            }
+
+            outputElement.innerText = 'Running query...';
+            try {
+                const result = await conn.query(sql);
+                const rows = result.toArray().map(r => r.toJSON());
+                lastQueryResults = rows;
+                lastQueryColumns = rows.length > 0 ? Object.keys(rows[0]) : [];
+                renderGrid(rows);
+                
+                if (rows.length >= 2 && lastQueryColumns.length >= 2) {
+                    visualizeBtn.style.display = 'block';
+                    visualizeBtn.disabled = false;
+                } else {
+                    visualizeBtn.style.display = 'none';
+                    visualizeBtn.disabled = true;
+                }
+                
+                outputElement.innerText = `Query complete. Returned ${rows.length} row(s).`;
+            } catch (err) {
+                outputElement.innerText = 'Query Error: ' + err.message;
+            }
+        }
+
+        async function ingestParquetIntoTable(tableName, parquetBytes, replaceTable = true) {
+            if (!parquetBytes || parquetBytes.length < 8) {
+                if (replaceTable) {
+                    await conn.query(`DROP TABLE IF EXISTS ${tableName};`);
+                }
+                return 0;
+            }
+
+            parquetFileSequence += 1;
+            const fileName = `${tableName}_${Date.now()}_${parquetFileSequence}.parquet`;
+            await db.registerFileBuffer(fileName, parquetBytes);
+
+            const countResult = await conn.query(`SELECT COUNT(*) AS row_count FROM read_parquet('${fileName}');`);
+            const countRows = countResult.toArray().map(r => r.toJSON());
+            const rowCount = Number(countRows[0]?.row_count ?? 0);
+
+            if (rowCount === 0) {
+                if (replaceTable) {
+                    await conn.query(`DROP TABLE IF EXISTS ${tableName};`);
+                }
+                return 0;
+            }
+
+            if (replaceTable) {
+                await conn.query(`DROP TABLE IF EXISTS ${tableName};`);
+                await conn.query(`CREATE TABLE ${tableName} AS SELECT * FROM read_parquet('${fileName}');`);
+            } else {
+                await conn.query(`CREATE TABLE IF NOT EXISTS ${tableName} AS SELECT * FROM read_parquet('${fileName}') LIMIT 0;`);
+                await conn.query(`INSERT INTO ${tableName} BY NAME SELECT * FROM read_parquet('${fileName}');`);
+            }
+
+            return rowCount;
+        }
+
+        function hasParquetMagic(bytes) {
+            if (!bytes || bytes.length < 12) {
+                return false;
+            }
+
+            const startsWithPar1 =
+                bytes[0] === 0x50 &&
+                bytes[1] === 0x41 &&
+                bytes[2] === 0x52 &&
+                bytes[3] === 0x31;
+
+            const last = bytes.length - 4;
+            const endsWithPar1 =
+                bytes[last] === 0x50 &&
+                bytes[last + 1] === 0x41 &&
+                bytes[last + 2] === 0x52 &&
+                bytes[last + 3] === 0x31;
+
+            return startsWithPar1 && endsWithPar1;
+        }
+
+        async function readParquetResponse(response) {
+            if (response.status === 204) {
+                return null;
+            }
+
+            if (!response.ok) {
+                throw new Error(`Endpoint error: status=${response.status}`);
+            }
+
+            const buffer = await response.arrayBuffer();
+            if (!buffer || buffer.byteLength < 8) {
+                return null;
+            }
+
+            const bytes = new Uint8Array(buffer);
+            if (!hasParquetMagic(bytes)) {
+                const contentType = response.headers.get('content-type') ?? 'unknown';
+                throw new Error(`Invalid parquet payload from endpoint (content-type: ${contentType}, bytes: ${bytes.length}).`);
+            }
+
+            return bytes;
+        }
+
+        async function getMaxTs(tableName) {
+            try {
+                const result = await conn.query(`SELECT MAX(TRY_CAST("_ts" AS BIGINT)) AS max_ts FROM ${tableName};`);
+                const rows = result.toArray().map(r => r.toJSON());
+                return rows[0]?.max_ts ?? null;
+            } catch {
+                return null;
+            }
+        }
+
+        async function getTableRowCount(tableName) {
+            const result = await conn.query(`SELECT COUNT(*) AS row_count FROM ${tableName};`);
+            const rows = result.toArray().map(r => r.toJSON());
+            return Number(rows[0]?.row_count ?? 0);
+        }
+
+        async function refreshData() {
+            if (!conn) {
+                outputElement.innerText = 'Initializing DuckDB...';
+                await initDuckDB();
+            }
+
+            outputElement.innerText = 'Checking latest _ts in DuckDB tables...';
+
+            try {
+                const [fabricMaxTs, userMaxTs] = await Promise.all([
+                    getMaxTs('questions_data'),
+                    getMaxTs('user_data')
+                ]);
+
+                const fabricTsParam = toTsQueryParam(fabricMaxTs);
+                const userTsParam = toTsQueryParam(userMaxTs);
+                const fabricUrl = fabricTsParam ? `/api/questions-data?ts=${encodeURIComponent(fabricTsParam)}` : '/api/questions-data';
+                const userUrl = userTsParam ? `/api/user-data?ts=${encodeURIComponent(userTsParam)}` : '/api/user-data';
+
+                outputElement.innerText = 'Fetching incremental data from endpoints...';
+
+                const [fabricResponse, userResponse] = await Promise.all([
+                    fetch(`${fabricUrl}${fabricUrl.includes('?') ? '&' : '?'}format=parquet`),
+                    fetch(`${userUrl}${userUrl.includes('?') ? '&' : '?'}format=parquet`)
+                ]);
+
+                if (!fabricResponse.ok || !userResponse.ok) {
+                    throw new Error(`Endpoint error: fabric=${fabricResponse.status}, user=${userResponse.status}`);
+                }
+
+                const [fabricParquetBytes, userParquetBytes] = await Promise.all([
+                    readParquetResponse(fabricResponse),
+                    readParquetResponse(userResponse)
+                ]);
+
+                outputElement.innerText = 'Appending new parquet rows into DuckDB...';
+
+                const [fabricAppended, userAppended] = await Promise.all([
+                    ingestParquetIntoTable('questions_data', fabricParquetBytes, false),
+                    ingestParquetIntoTable('user_data', userParquetBytes, false)
+                ]);
+
+                const [fabricTotal, userTotal] = await Promise.all([
+                    getTableRowCount('questions_data'),
+                    getTableRowCount('user_data')
+                ]);
+
+                setEndpointRowCounts(fabricTotal, userTotal);
+
+                if (fabricAppended === 0 && userAppended === 0) {
+                    isDataLoaded = true;
+                    queryElement.disabled = false;
+                    runQueryButton.disabled = false;
+                    outputElement.innerText = `Refresh complete. No new rows found. Totals: questions_data=${fabricTotal}, user_data=${userTotal}.`;
+                    return;
+                }
+
+                isDataLoaded = true;
+                queryElement.disabled = false;
+                runQueryButton.disabled = false;
+                outputElement.innerText = `Refresh complete. Appended questions_data=${fabricAppended}, user_data=${userAppended}. Totals: questions_data=${fabricTotal}, user_data=${userTotal}.`;
+                await runQuery();
+            } catch (err) {
+                outputElement.innerText = 'Refresh Error: ' + err.message;
+            }
+        }
+
+        async function initDuckDB() {
+            const JSDELIVR_BUNDLES = duckdb.getJsDelivrBundles();
+            const bundle = await duckdb.selectBundle(JSDELIVR_BUNDLES);
+
+            const workerUrl = URL.createObjectURL(
+                new Blob([`importScripts("${bundle.mainWorker}");`], { type: "text/javascript" })
+            );
+            const worker = new Worker(workerUrl);
+            db = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(), worker);
+
+            await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+            await db.open({ path: ':memory:' });
+
+            conn = await db.connect();
+            URL.revokeObjectURL(workerUrl);
+        }
+
+        async function loadData() {
+            outputElement.innerText = "Initializing DuckDB...";
+
+            try {
+                if (!conn) {
+                    await initDuckDB();
+                }
+
+                outputElement.innerText = "C# backend is fetching data from both endpoints...";
+
+                const [fabricResponse, userResponse] = await Promise.all([
+                    fetch('/api/questions-data?format=parquet'),
+                    fetch('/api/user-data?format=parquet')
+                ]);
+
+                if (!fabricResponse.ok || !userResponse.ok) {
+                    throw new Error(`Endpoint error: fabric=${fabricResponse.status}, user=${userResponse.status}`);
+                }
+
+                const [fabricParquetBytes, userParquetBytes] = await Promise.all([
+                    readParquetResponse(fabricResponse),
+                    readParquetResponse(userResponse)
+                ]);
+
+                outputElement.innerText = "Ingesting parquet datasets into DuckDB...";
+
+                const [fabricCount, userCount] = await Promise.all([
+                    ingestParquetIntoTable('questions_data', fabricParquetBytes),
+                    ingestParquetIntoTable('user_data', userParquetBytes)
+                ]);
+
+                if (fabricCount === 0 && userCount === 0) {
+                    setEndpointRowCounts(fabricCount, userCount);
+                    outputElement.innerText = "No rows returned from either endpoint.";
+                    return;
+                }
+
+                setEndpointRowCounts(fabricCount, userCount);
+
+                if (userCount > 0) {
+                    queryElement.value = 'SELECT * FROM user_data LIMIT 100;';
+                } else if (fabricCount > 0) {
+                    queryElement.value = 'SELECT * FROM questions_data LIMIT 100;';
+                }
+
+                isDataLoaded = true;
+                queryElement.disabled = false;
+                runQueryButton.disabled = false;
+                outputElement.innerText = `Loaded questions_data=${fabricCount}, user_data=${userCount}. Enter a query and click Run Query.`;
+                await runQuery();
+
+            } catch (err) {
+                outputElement.innerText = "Execution Error: " + err.message + "\n\nStack:\n" + err.stack;
+            }
+        }
+
+        if (loadDataNavElement) {
+            loadDataNavElement.addEventListener('click', async (event) => {
+                event.preventDefault();
+                await loadData();
+            });
+        }
+
+        if (refreshDataNavElement) {
+            refreshDataNavElement.addEventListener('click', async (event) => {
+                event.preventDefault();
+                await refreshData();
+            });
+        }
+
+        runQueryButton.addEventListener('click', runQuery);
+
+        if (visualizeBtn) {
+            visualizeBtn.addEventListener('click', () => {
+                if (isChartMode) {
+                    renderGrid(lastQueryResults);
+                } else {
+                    visualizeResults(lastQueryResults, lastQueryColumns);
+                }
+            });
+        }
+    </script>
